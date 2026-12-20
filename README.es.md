@@ -54,9 +54,10 @@ El script:
 
 1. Mide la duración del video con `ffprobe`
 2. Calcula el presupuesto total de bitrate para el tamaño pedido
-3. Reserva una porción para audio (AAC, configurable)
+3. Reserva una porción para audio (AAC, configurable), o nada si la entrada no tiene pista de audio
 4. Codifica el video con `ffmpeg` en dos pasadas
-5. Genera un `.mp4` cerca del tamaño objetivo
+5. Verifica el tamaño real de salida y vuelve a codificar con un bitrate corregido si se pasó
+6. Genera un `.mp4` igual o menor al tamaño objetivo
 
 Si el archivo original ya es más chico que el objetivo, el script se detiene y te avisa.
 
@@ -72,10 +73,14 @@ flowchart LR
     H["Bitrate de Audio"] --> C
     C -->|"margen de seguridad"| D["Pasada 1: Análisis"]
     D --> E["Pasada 2: Codificación"]
-    E --> F["Salida .mp4"]
+    E --> V{"¿Se pasó?"}
+    V -->|"sí: bajar bitrate"| E
+    V -->|"no"| F["Salida .mp4"]
 ```
 
 El script estima el bitrate total a partir de `tamaño objetivo / duración`, aplica un margen de seguridad del 2%, resta el bitrate de audio y usa el resto para video. La codificación en dos pasadas distribuye los bits de forma más inteligente entre escenas, haciendo que el tamaño final sea más predecible que con una sola pasada.
+
+Aun así los encoders se pasan del bitrate pedido, sobre todo en clips cortos, así que el script mide la salida real. Si supera el target, repite la pasada 2 con un bitrate corregido (hasta 2 reintentos; reutiliza las estadísticas de la pasada 1). Si igual no entra, conserva el archivo pero termina con código `2` en vez de reportar éxito.
 
 ---
 
@@ -281,13 +286,16 @@ Mismo video, mismo target (`25mb`), misma Mac:
 | `libx264` (CPU) | ~40s | 24.94 MB | Dentro del target |
 | `h264_videotoolbox` (GPU) | ~71s | 26.29 MB | Se pasó del target |
 
-Para flujos estrictos de tamaño objetivo, `libx264` (CPU) es el default recomendado. La codificación GPU puede ser útil para velocidad en otros escenarios, pero para este caso específico de two-pass orientado a tamaño, CPU fue tanto más rápida como más precisa en las pruebas reales.
+Este benchmark se tomó con la v1.0.0. VideoToolbox no tiene modo de dos pasadas (ffmpeg ignora `-pass` en silencio), así que esa versión corría una primera pasada inútil, lo que explica tanto el tiempo extra como el exceso de tamaño. Desde la v1.1.0 los encoders por hardware hacen una sola pasada y dependen de la verificación y el reintento para quedar dentro del target.
+
+Para flujos estrictos de tamaño objetivo, `libx264` (CPU) sigue siendo el default recomendado: el control de bitrate real en dos pasadas da mejor calidad con el mismo tamaño.
 
 ---
 
 ## Notas Importantes
 
-- El tamaño final es aproximado, no está garantizado que coincida exactamente con el valor pedido
+- La salida se verifica contra el target: el script reintenta si se pasa y termina con código `2` si igual no entra
+- El tamaño final queda apenas por debajo del target, no exactamente en él
 - Si el archivo de entrada ya está por debajo del target, el script termina antes
 - Targets muy chicos en videos largos pueden dar mala calidad o fallar
 - Para límites estrictos de plataforma, apuntá por debajo del máximo oficial

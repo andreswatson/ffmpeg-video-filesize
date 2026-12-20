@@ -8,7 +8,8 @@ DEFAULT_PRESET="medium"
 DEFAULT_VIDEO_ENCODER="libx264"
 DEFAULT_GPU_VIDEO_ENCODER="h264_videotoolbox"
 SAFETY_FACTOR="0.98"
-VERSION="1.0.0"
+MAX_SIZE_RETRIES=2
+VERSION="1.1.0"
 
 usage() {
     cat <<EOF
@@ -266,6 +267,17 @@ duration_seconds="$(ffprobe \
 
 is_positive_number "$duration_seconds" || fail "The input video has an invalid duration: $duration_seconds"
 
+# Do not reserve audio budget for an input that has no audio stream.
+input_has_audio=0
+if [[ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$input_file" | head -n 1)" ]]; then
+    input_has_audio=1
+fi
+
+effective_audio_kbps="$audio_bitrate_kbps"
+if [[ "$input_has_audio" -eq 0 ]]; then
+    effective_audio_kbps=0
+fi
+
 total_bitrate_kbps="$(awk \
     -v size_bytes="$target_size_bytes" \
     -v duration="$duration_seconds" \
@@ -274,7 +286,7 @@ total_bitrate_kbps="$(awk \
 
 video_bitrate_kbps="$(awk \
     -v total="$total_bitrate_kbps" \
-    -v audio="$audio_bitrate_kbps" \
+    -v audio="$effective_audio_kbps" \
     'BEGIN { printf "%.0f", total - audio }')"
 
 if ! awk -v bitrate="$video_bitrate_kbps" 'BEGIN { exit !(bitrate > 0) }'; then
@@ -282,18 +294,34 @@ if ! awk -v bitrate="$video_bitrate_kbps" 'BEGIN { exit !(bitrate > 0) }'; then
 fi
 
 passlog_prefix="$(mktemp "${TMPDIR:-/tmp}/ffmpeg-filesize.XXXXXX")"
+encode_succeeded=0
 
 cleanup() {
     rm -f "${passlog_prefix}"*
+    # Never leave a half-written output behind if ffmpeg failed or was interrupted.
+    if [[ "$encode_succeeded" -eq 0 && "${output_started:-0}" -eq 1 ]]; then
+        rm -f "$output_file"
+    fi
 }
 
 trap cleanup EXIT
 
-is_videotoolbox_encoder=0
+# Hardware encoders such as VideoToolbox have no two-pass mode: ffmpeg
+# silently ignores -pass for them, so a first pass would only waste time.
+use_two_pass=1
 preset_display="$preset"
+declare -a preset_args=(-preset "$preset")
 if [[ "$video_encoder" == *_videotoolbox ]]; then
-    is_videotoolbox_encoder=1
+    use_two_pass=0
     preset_display="n/a for $video_encoder"
+    preset_args=()
+fi
+
+declare -a audio_args
+if [[ "$effective_audio_kbps" -eq 0 ]]; then
+    audio_args=(-an)
+else
+    audio_args=(-c:a aac -b:a "${effective_audio_kbps}k")
 fi
 
 printf 'Input file:        %s\n' "$input_file"
@@ -302,87 +330,109 @@ printf 'Target size:       %s (%s MB)\n' "$target_size_label" "$target_size_mb"
 printf 'Duration:          %.2f seconds\n' "$duration_seconds"
 printf 'Video encoder:     %s\n' "$video_encoder"
 printf 'Video bitrate:     %sk\n' "$video_bitrate_kbps"
-if [[ "$audio_bitrate_kbps" -eq 0 ]]; then
+if [[ "$input_has_audio" -eq 0 ]]; then
+    printf 'Audio:             none in input (full budget goes to video)\n'
+elif [[ "$effective_audio_kbps" -eq 0 ]]; then
     printf 'Audio:             disabled\n'
 else
-    printf 'Audio bitrate:     %sk AAC\n' "$audio_bitrate_kbps"
+    printf 'Audio bitrate:     %sk AAC\n' "$effective_audio_kbps"
 fi
 printf 'Preset:            %s\n' "$preset_display"
+if [[ "$use_two_pass" -eq 1 ]]; then
+    printf 'Passes:            2\n'
+else
+    printf 'Passes:            1 (%s has no two-pass mode)\n' "$video_encoder"
+fi
 printf 'Output file:       %s\n\n' "$output_file"
 
-if [[ "$is_videotoolbox_encoder" -eq 1 ]]; then
+if [[ "$use_two_pass" -eq 1 ]]; then
     ffmpeg \
         -hide_banner \
         -y \
         -i "$input_file" \
         -c:v "$video_encoder" \
+        ${preset_args[@]+"${preset_args[@]}"} \
         -pix_fmt yuv420p \
         -b:v "${video_bitrate_kbps}k" \
         -pass 1 \
         -passlogfile "$passlog_prefix" \
         -an \
-        -f mp4 \
-        /dev/null
-else
-    ffmpeg \
-        -hide_banner \
-        -y \
-        -i "$input_file" \
-        -c:v "$video_encoder" \
-        -preset "$preset" \
-        -pix_fmt yuv420p \
-        -b:v "${video_bitrate_kbps}k" \
-        -pass 1 \
-        -passlogfile "$passlog_prefix" \
-        -an \
-        -f mp4 \
+        -f null \
         /dev/null
 fi
+
+# Final encode. Pass 1 statistics remain valid for a different bitrate,
+# so a retry only has to repeat this step.
+encode_final() {
+    local overwrite_flag="$1"
+    local -a pass_args=()
+    if [[ "$use_two_pass" -eq 1 ]]; then
+        pass_args=(-pass 2 -passlogfile "$passlog_prefix")
+    fi
+
+    output_started=1
+    ffmpeg \
+        -hide_banner \
+        "$overwrite_flag" \
+        -i "$input_file" \
+        -c:v "$video_encoder" \
+        ${preset_args[@]+"${preset_args[@]}"} \
+        -pix_fmt yuv420p \
+        -b:v "${video_bitrate_kbps}k" \
+        ${pass_args[@]+"${pass_args[@]}"} \
+        "${audio_args[@]}" \
+        -movflags +faststart \
+        "$output_file"
+}
 
 ffmpeg_overwrite_flag="-n"
 if [[ "$force_overwrite" -eq 1 ]]; then
     ffmpeg_overwrite_flag="-y"
 fi
 
-declare -a audio_args
-if [[ "$audio_bitrate_kbps" -eq 0 ]]; then
-    audio_args=(-an)
-else
-    audio_args=(-c:a aac -b:a "${audio_bitrate_kbps}k")
-fi
-
-if [[ "$is_videotoolbox_encoder" -eq 1 ]]; then
-    ffmpeg \
-        -hide_banner \
-        "$ffmpeg_overwrite_flag" \
-        -i "$input_file" \
-        -c:v "$video_encoder" \
-        -pix_fmt yuv420p \
-        -b:v "${video_bitrate_kbps}k" \
-        -pass 2 \
-        -passlogfile "$passlog_prefix" \
-        "${audio_args[@]}" \
-        -movflags +faststart \
-        "$output_file"
-else
-    ffmpeg \
-        -hide_banner \
-        "$ffmpeg_overwrite_flag" \
-        -i "$input_file" \
-        -c:v "$video_encoder" \
-        -preset "$preset" \
-        -pix_fmt yuv420p \
-        -b:v "${video_bitrate_kbps}k" \
-        -pass 2 \
-        -passlogfile "$passlog_prefix" \
-        "${audio_args[@]}" \
-        -movflags +faststart \
-        "$output_file"
-fi
-
+encode_final "$ffmpeg_overwrite_flag"
 output_size_bytes="$(wc -c < "$output_file" | tr -d '[:space:]')"
+
+# Encoders routinely overshoot the requested bitrate, especially on short
+# clips. Verify the real size and re-encode with a corrected bitrate.
+attempt=1
+while [[ "$output_size_bytes" -gt "$target_size_bytes" && "$attempt" -le "$MAX_SIZE_RETRIES" ]]; do
+    previous_video_kbps="$video_bitrate_kbps"
+    video_bitrate_kbps="$(awk \
+        -v video="$video_bitrate_kbps" \
+        -v audio="$effective_audio_kbps" \
+        -v target="$target_size_bytes" \
+        -v actual="$output_size_bytes" \
+        -v duration="$duration_seconds" \
+        -v safety="$SAFETY_FACTOR" \
+        'BEGIN {
+            excess_kbps = (actual - target * safety) * 8 / 1000 / duration
+            printf "%.0f", video - excess_kbps * (video / (video + audio))
+        }')"
+
+    if ! awk -v new="$video_bitrate_kbps" -v old="$previous_video_kbps" 'BEGIN { exit !(new > 0 && new < old) }'; then
+        break
+    fi
+
+    output_mb="$(awk -v bytes="$output_size_bytes" 'BEGIN { printf "%.2f", bytes / 1024 / 1024 }')"
+    printf '\nOutput is %s MB, above the %s MB target. Retrying (%d/%d) at %sk video...\n\n' \
+        "$output_mb" "$target_size_mb" "$attempt" "$MAX_SIZE_RETRIES" "$video_bitrate_kbps"
+
+    encode_final -y
+    output_size_bytes="$(wc -c < "$output_file" | tr -d '[:space:]')"
+    attempt=$((attempt + 1))
+done
+
+encode_succeeded=1
 output_size_mb="$(awk -v bytes="$output_size_bytes" 'BEGIN { printf "%.2f", bytes / 1024 / 1024 }')"
+
+if [[ "$output_size_bytes" -gt "$target_size_bytes" ]]; then
+    printf '\nWarning: could not fit within the target size.\n' >&2
+    printf 'Created:           %s\n' "$output_file"
+    printf 'Final size:        %s MB (target %s MB)\n' "$output_size_mb" "$target_size_mb"
+    exit 2
+fi
 
 printf '\nDone.\n'
 printf 'Created:           %s\n' "$output_file"
-printf 'Final size:        %s MB\n' "$output_size_mb"
+printf 'Final size:        %s MB (target %s MB)\n' "$output_size_mb" "$target_size_mb"

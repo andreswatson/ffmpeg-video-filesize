@@ -54,9 +54,10 @@ The script:
 
 1. Measures the video duration with `ffprobe`
 2. Calculates the total bitrate budget for the requested file size
-3. Reserves a portion for audio (AAC, configurable)
+3. Reserves a portion for audio (AAC, configurable), or none if the input has no audio track
 4. Encodes the video using two-pass `ffmpeg`
-5. Produces a `.mp4` file close to the target size
+5. Checks the real output size and re-encodes with a corrected bitrate if it overshot
+6. Produces a `.mp4` file at or below the target size
 
 If the original file is already smaller than the target, the script stops and tells you.
 
@@ -72,10 +73,14 @@ flowchart LR
     H["Audio Bitrate"] --> C
     C -->|"safety margin"| D["Pass 1: Analyze"]
     D --> E["Pass 2: Encode"]
-    E --> F["Output .mp4"]
+    E --> V{"Over target?"}
+    V -->|"yes: lower bitrate"| E
+    V -->|"no"| F["Output .mp4"]
 ```
 
 The script estimates the total bitrate from `target size / duration`, applies a 2% safety margin, subtracts the audio bitrate, and uses the remainder for video. Two-pass encoding distributes bits more intelligently across scenes, making the final size more predictable than single-pass.
+
+Encoders still overshoot the requested bitrate, especially on short clips, so the script measures the actual output. If it is above the target, it repeats pass 2 with a corrected bitrate (up to 2 retries; pass 1 statistics are reused). If the file still does not fit, it is kept but the script exits with code `2` instead of reporting success.
 
 ---
 
@@ -281,13 +286,16 @@ Same video, same target (`25mb`), same Mac:
 | `libx264` (CPU) | ~40s | 24.94 MB | Within target |
 | `h264_videotoolbox` (GPU) | ~71s | 26.29 MB | Overshot target |
 
-For strict size-targeted workflows, `libx264` (CPU) is the recommended default. GPU encoding can be useful for speed in other scenarios, but for this specific two-pass size-targeting use case, CPU was both faster and more accurate in real tests.
+This benchmark was taken with v1.0.0. VideoToolbox has no two-pass mode (ffmpeg silently ignores `-pass` for it), so that version ran a useless first pass, which explains both the extra time and the overshoot. Since v1.1.0 hardware encoders run a single pass and rely on the size check and retry to land within the target.
+
+For strict size-targeted workflows, `libx264` (CPU) is still the recommended default: real two-pass rate control gives better quality at the same size.
 
 ---
 
 ## Important Notes
 
-- The final file size is approximate, not guaranteed to match the exact requested value
+- The output is verified against the target: the script retries if it overshoots and exits with code `2` if it still cannot fit
+- The final size lands slightly below the target, not exactly on it
 - If the input file is already below the target, the script exits early
 - Very small targets on long videos may produce poor quality or fail
 - For strict platform limits, aim below the official maximum
